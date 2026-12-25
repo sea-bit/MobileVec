@@ -1,0 +1,25 @@
+name: MobileVec host tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build/host --parallel 2
+      - name: Run tests
+        run: ctest --test-dir build/host --output-on-failure
+      - name: Check selection
+        run: python3 experiments/section74/variants/fast/check_selection.py
+      - name: Check Python sources
+        run: python3 -m compileall -q baseline calculator experiments tools

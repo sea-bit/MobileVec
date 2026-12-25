@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>MobileVec SIFT1M WebANNS benchmark</title>
+<pre id="status">Starting</pre>
+<script src="webanns_core.js"></script>
+<script>
+
+const stats = window.stats = {stage: "idle"};
+function status(stage, fields = {}) {
+  Object.assign(stats, {stage}, fields);
+  document.querySelector("#status").textContent = JSON.stringify(stats);
+}
+function get(url) { return fetch(url, {cache: "no-store"}).then(r => {
+  if (!r.ok) throw Error(url + ": " + r.status);
+  return r;
+}); }
+let qrows, grows;
+async function loadGraph(w, url) {
+  const g = new DataView(await (await get(url)).arrayBuffer());
+  let off = 0;
+  const take = () => { const x = g.getInt32(off, true); off += 4; return x; };
+  if (take() !== 0x57414e4e) throw Error("Bad graph format");
+  const n = take(), layers = take(), ep = take(), m = take(), efc = take();
+  const h = w.hnswInstance;
+  h.loadJsonlIndex(JSON.stringify({
+    distanceFunctionType: "euclidean", efConstruction: efc,
+    entryPointKey: ep, m, mMax0: 2*m, ml: 1/Math.log(m), seed: 100
+  }));
+  for (let l = 0; l < layers; ++l) {
+    h.loadJsonlIndex('{"graphlayer":' + l + '}');
+    const nodes = take();
+    for (let i = 0; i < nodes; ++i) {
+      const id = take(), degree = take();
+      h.loadJsonlIndex('{"key":' + id + '}');
+      for (let j = 0; j < degree; ++j) {
+        const neighbor = take(), dis = g.getFloat32(off, true); off += 4;
+        h.loadJsonlIndex('{"nkey":' + neighbor + ',"distance":' + dis + '}');
+      }
+      if (i % 8192 === 0) {
+        status("graph", {layer: l, nodes, i});
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+  }
+  if (off !== g.byteLength) throw Error("Unconsumed graph bytes");
+  return {n, ep, graph_bytes: off};
+}
+async function provision(w, n, ep) {
+  const resp = await get("base.fvecs");
+  const reader = resp.body.getReader();
+  const db = w.dbInstance;
+  let id = 0, tail = new Uint8Array(), vs = [], ks = [], epVector;
+  const row = 129*4;
+  async function flush() {
+    if (!vs.length) return;
+    await db.vt.db.transaction("rw", db.vt, db.kt, async () => {
+      await db.vt.bulkPut(vs);
+      await db.kt.bulkPut(ks);
+    });
+    vs = []; ks = [];
+    status("vectors", {loaded: id, total: n});
+  }
+  while (id < n) {
+    const {value, done} = await reader.read();
+    if (done) throw Error("Short base vectors stream");
+    const b = new Uint8Array(tail.length + value.length);
+    b.set(tail); b.set(value, tail.length);
+    let i = 0;
+    const v = new DataView(b.buffer);
+    for (; i + row <= b.length && id < n; i += row) {
+      if (v.getInt32(i, true) !== 128) throw Error("Unexpected base dimension");
+      const x = new Float32Array(b.buffer.slice(i + 4, i + row));
+      if (id === ep) epVector = x;
+      vs.push({iid: id, value: x});
+      ks.push({iid: id, key: String(id)});
+      ++id;
+      if (vs.length >= 2048) await flush();
+    }
+    tail = b.slice(i);
+  }
+  await flush();
+  await reader.cancel().catch(() => {});
+  if (!epVector) throw Error("Couldn't find graph entry point in base");
+  w.dataManager.curID = n;
+  w.dataManager.valueManager.set(ep, epVector);
+  w.hnswInstance.insertSkipIndex(ep, epVector, -1);
+}
+window.prepare = async ({wasmMiB=64, jsMiB=0, graph="graph.bin"} = {}) => {
+  status("init");
+  const w = GWRAG.wragInstance;
+  Object.assign(GWRAG.expSettings, {
+    wasmMemory: wasmMiB*1048576, jsMemory: jsMiB*1048576,
+    m: 16, efConstruction: 200, lazyLoading: true, cacheStrategy: "FIFO",
+  });
+  await GWRAG.initWrag();
+  status("download_graph");
+  const g = await loadGraph(w, graph);
+  await provision(w, g.n, g.ep);
+  qrows = new Float32Array(await (await get("query.fvecs")).arrayBuffer());
+  grows = new Int32Array(await (await get("groundtruth.ivecs")).arrayBuffer());
+  const storage = await navigator.storage.estimate();
+  status("prepared", {...g, storage_usage_bytes: storage.usage, wasmMiB, jsMiB});
+  return {...stats};
+};
+window.run = async (ef, begin, count, warm=128, detail=false) => {
+  GWRAG.expSettings.queryEf = ef;
+  const w = GWRAG.wragInstance;
+  const db = w.dbInstance;
+  const original = db.bulkGetValues;
+  const originalSingle = db.getValue;
+  let reads = 0;
+  db.bulkGetValues = function(ids) { reads += ids.length; return original.call(this, ids); };
+  db.getValue = function(id) { ++reads; return originalSingle.call(this, id); };
+  const stride = grows[0]+1;
+  let hit = 0, totalMs = 0, vectorReads = 0, times = [], perQuery = [];
+  try {
+    for (let i = -warm; i < count; ++i) {
+      const id = i < 0 ? i + warm : begin + i;
+      const query = Array.from(qrows.subarray(id*129+1, (id+1)*129));
+      reads = 0;
+      const start = performance.now();
+      const pred = await GWRAG.fastQuery(query, 10);
+      const ms = performance.now() - start;
+      if (i < 0) continue;
+      const vecReads = reads;
+      if (pred.length !== 10) throw Error("Fewer than 10 results: " + JSON.stringify(pred));
+      const got = new Set(pred.map(Number));
+      if (got.size !== 10 || [...got].some(x => !Number.isInteger(x) || x < 0 || x >= stats.n))
+        throw Error("Invalid results");
+      let h = 0;
+      for (let j = 0; j < 10; ++j) h += got.has(grows[id*stride+1+j]) ? 1 : 0;
+      hit += h;
+      totalMs += ms;
+      times.push(ms);
+      vectorReads += vecReads;
+      if (detail) perQuery.push({id, ms, hits: h, vectorReads: vecReads, labels: pred.map(Number)});
+      if (i % 64 === 0) status("query", {ef, query: i+1, count, partial_recall: hit/((i+1)*10)});
+    }
+  } finally {
+    db.bulkGetValues = original;
+    db.getValue = originalSingle;
+  }
+  times.sort((a,b) => a-b);
+  const pct = p => times[Math.ceil(p*count)-1];
+  const row = {ef, begin, count, warm, hit, recall: hit/(10*count), mean_ms: totalMs/count,
+    p50_ms: pct(.5), p95_ms: pct(.95), p99_ms: pct(.99),
+    vector_db_reads_per_query: vectorReads/count,
+    logical_vector_db_bytes_per_query: vectorReads*128*4/count};
+  status("query_done", {ef, last: row});
+  return detail ? {row, perQuery} : {row};
+};
+</script>

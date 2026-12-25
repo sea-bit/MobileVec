@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.idl text eol=lf
+hnswlib-master/** linguist-vendored

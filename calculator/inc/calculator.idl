@@ -1,0 +1,54 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+const string IDL_VERSION = "1.2.3";
+interface calculator : remote_handle64 {
+    long sum(in sequence<long> values, rout long long result);
+    long max(in sequence<long> values, rout long result);
+    long diff(in sequence<long> values, rout long long result);
+
+    long compute_distances_all_queries_hvx(
+        in int32 dim,
+        in sequence<int8> batch_q,
+        in sequence<int8> batch_v,
+        rout sequence<int8> batch_diff_out,
+
+        in sequence<int32> cluster_size,
+        in int32 nq,
+        in int32 actural_cand,
+        in int32 maxpernq
+    );
+    long compute_distances_all_queries_hvx_profiled(
+        in int32 dim,
+        in sequence<int8> batch_q,
+        in sequence<int8> batch_v,
+        rout sequence<int8> batch_diff_out,
+        in sequence<int32> cluster_size,
+        rout sequence<uint64> profile_out,
+        in int32 nq,
+        in int32 actural_cand,
+        in int32 maxpernq,
+        in int32 enable_prefetch
+    );
+    long gather_vectors_dsp(
+        in sequence<int8> all_codes,
+        in sequence<int32> assign_ids,
+        in sequence<int32> assign_offsets,
+        in sequence<int32> candidates,
+        rout sequence<int8> collected_v,
+        in int32 nq,
+        in int32 dim,
+        in int32 actural_cand,
+        in int32 max_cand_per_q
+    );
+    long fast_quantize(
+        in sequence<float> data,
+        in sequence<float> mins,
+        in sequence<float> inv_ranges,
+        rout sequence<uint8> codes,
+        in sequence<float> temp_buf,
+        in sequence<float> out_buf,
+        in int32 total_vec,
+        in int32 dim
+    );
+};

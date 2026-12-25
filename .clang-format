@@ -1,0 +1,8 @@
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 108
+SortIncludes: false
+FixNamespaceComments: false
+ReflowComments: false
+AllowShortFunctionsOnASingleLine: Inline
+Standard: c++17
